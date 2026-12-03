@@ -127,6 +127,9 @@ printsettings:
 $(OBJDIR)/mod_elt_matrix.o $(MODDIR)/mod_elt_matrix.mod: $(CGDEP)
 $(OBJDIR)/mod_elt_matrix_fft.o $(MODDIR)/mod_elt_matrix_fft.mod: $(CGDEP)
 
+$(OBJDIR)/mod_uncoupled_projection.o $(MODDIR)/mod_uncoupled_projection.mod \
+$(DEPDIR)/mod_uncoupled_projection.d: particles/diagnostics/uncoupled_projection_assembly.h
+
 # For each source dir add an explicit rule with the template
 $(foreach dir,$(DIRS),$(eval $(call O_TEMPLATE,$(dir)/)))
 # For each source dir add a rule to create dependency files

@@ -328,7 +328,10 @@ end subroutine default_flux_grid
 subroutine project_f(rank,master,node_list,element_list,f,ifail,filter,filter_hyper,integral,&
   apply_dirichlet_bnd_in)
   use mod_uncoupled_projection, only: assemble_projection_matrix, assemble_projection_matrix_n0
+  use phys_module, only: treat_axis
+  use mod_axis_treatment, only: new_to_old_dofs_on_the_axis
   use mpi_mod
+  real*8 :: new_axis_dofs(4), old_axis_dofs(4)
   type(type_node_list), intent(inout)    :: node_list
   type(type_element_list), intent(inout) :: element_list
   integer,intent(inout)                  :: ifail
@@ -379,7 +382,7 @@ subroutine project_f(rank,master,node_list,element_list,f,ifail,filter,filter_hy
 
   ! Setup RHS by integrating manually
   allocate(p%rhs(p%n))
-  call calc_rhs_f(node_list,element_list,f,p%rhs)
+  call calc_rhs_f(node_list,element_list,f,p%rhs,apply_axis=treat_axis)
 
   call DMUMPS(p)
 
@@ -393,6 +396,11 @@ subroutine project_f(rank,master,node_list,element_list,f,ifail,filter,filter_hy
       index = 2*(node_list%node(i)%index(k)-1) + 1
       node_list%node(i)%values(1,k,1) = p%rhs(index)
     enddo
+    if (treat_axis .and. node_list%node(i)%axis_node) then
+      new_axis_dofs = node_list%node(i)%values(1,1:4,1)
+      call new_to_old_dofs_on_the_axis(node_list, i, new_axis_dofs, old_axis_dofs)
+      node_list%node(i)%values(1,1:4,1) = old_axis_dofs
+    endif
   enddo
 
   p%JOB=-2
@@ -400,9 +408,10 @@ subroutine project_f(rank,master,node_list,element_list,f,ifail,filter,filter_hy
 end subroutine project_f
 
 !> Calculate the right-hand side of a distribution f (toroidally symmetric)
-subroutine calc_rhs_f(node_list,element_list,f,rhs)
+subroutine calc_rhs_f(node_list,element_list,f,rhs,apply_axis)
   use basis_at_gaussian
-  use phys_module, only : TWOPI
+  use phys_module, only : TWOPI, treat_axis
+  use mod_axis_treatment, only: transform_projection_rhs_for_axis_element, validate_projection_axis_mesh
   type(type_node_list),    intent(inout) :: node_list
   type(type_element_list), intent(inout) :: element_list
   real*8, external   :: f
@@ -413,6 +422,14 @@ subroutine calc_rhs_f(node_list,element_list,f,rhs)
   type(type_node)    :: nodes(4)
   type(type_element) :: element
 
+  logical, intent(in), optional :: apply_axis
+  logical :: transform_axis, axis_element
+  real*8 :: rhs_element(n_degrees,n_vertex_max,1)
+
+  ! The default remains the raw deposition load used by sampling tests.
+  transform_axis = .false.
+  if (present(apply_axis)) transform_axis = apply_axis .and. treat_axis
+  if (transform_axis) call validate_projection_axis_mesh(node_list, element_list)
   rhs = 0.d0
 
   do i_elm=1,element_list%n_elements
@@ -422,6 +439,9 @@ subroutine calc_rhs_f(node_list,element_list,f,rhs)
     do m=1,n_vertex_max
       nodes(m) = node_list%node(element%vertex(m))
     enddo
+
+    axis_element = transform_axis .and. any(nodes(:)%axis_node)
+    if (axis_element) rhs_element = 0.d0
 
     ! Set up gauss points in this element
     x_g = 0.d0; x_s = 0.d0; x_t = 0.d0; y_g = 0.d0; y_s = 0.d0; y_t = 0.d0
@@ -455,11 +475,24 @@ subroutine calc_rhs_f(node_list,element_list,f,rhs)
             index = 2*(nodes(i)%index(j)-1) + 1
 
             v   = h(i,j,ms,mt)  * element%size(i,j)
+            if (axis_element) then
+              rhs_element(j,i,1) = rhs_element(j,i,1) + f(x_g(ms,mt), y_g(ms,mt)) * v * xjac * x_g(ms,mt) * wst * TWOPI
+            else
             rhs(index) = rhs(index) + f(x_g(ms,mt), y_g(ms,mt)) * v * xjac * x_g(ms,mt) * wst * TWOPI
+            endif
           enddo
         enddo
       enddo
     enddo
+    if (axis_element) then
+      call transform_projection_rhs_for_axis_element(node_list, element, i_elm, rhs_element, 1)
+      do i = 1, n_vertex_max
+        do j = 1, n_degrees
+          index = 2*(nodes(i)%index(j)-1) + 1
+          rhs(index) = rhs(index) + rhs_element(j,i,1)
+        enddo
+      enddo
+    endif
   enddo
 end subroutine calc_rhs_f
 

@@ -10,6 +10,97 @@ module mod_axis_treatment
 
 contains
 
+! Check the topology assumed by particle projection axis transforms.  The four
+! shared equations describe one axis; the last equation is inactive.  Return a
+! representative node so the assembler can constrain that equation only once.
+subroutine validate_projection_axis_mesh(node_list, element_list, first_axis_node)
+use data_structure
+use phys_module, only: treat_axis, fix_axis_nodes, n_tht
+implicit none
+type(type_node_list), intent(in) :: node_list
+type(type_element_list), intent(in) :: element_list
+integer, intent(out), optional :: first_axis_node
+integer :: first, i, j, k, ie, vertices(n_vertex_max)
+logical :: on_axis(n_vertex_max)
+
+if (present(first_axis_node)) first_axis_node = 0
+if (.not. treat_axis) return
+if (fix_axis_nodes) error stop 'Projection: treat_axis and fix_axis_nodes are mutually exclusive.'
+if (n_degrees /= 4) error stop 'Projection axis treatment requires cubic Hermite elements.'
+first = 0
+do i = 1, node_list%n_nodes
+  if (.not. node_list%node(i)%axis_node) cycle
+  if (first == 0) first = i
+  if (node_list%node(i)%axis_dof /= 2 .and. node_list%node(i)%axis_dof /= 3) &
+    error stop 'Projection: unsupported axis_dof.'
+  if (node_list%node(i)%constrained) error stop 'Projection: constrained axis nodes are unsupported.'
+  if (any(node_list%node(i)%index <= 0)) error stop 'Projection: invalid axis equation index.'
+  if (any(node_list%node(i)%index /= node_list%node(first)%index)) &
+    error stop 'Projection: axis nodes must share their equation indices.'
+enddo
+if (first == 0) return
+if (any(node_list%node(first)%index > maxval(node_list%node(1:node_list%n_nodes)%index(4)))) &
+  error stop 'Projection: axis equation index exceeds the assembled system size.'
+do j = 1, n_degrees
+  do k = j+1, n_degrees
+    if (node_list%node(first)%index(j) == node_list%node(first)%index(k)) &
+      error stop 'Projection: the four axis equations must be distinct.'
+  enddo
+enddo
+do i = 1, node_list%n_nodes
+  if (node_list%node(i)%axis_node) cycle
+  do j = 1, n_degrees
+    if (any(node_list%node(i)%index == node_list%node(first)%index(j))) &
+      error stop 'Projection: an off-axis node shares an axis equation.'
+  enddo
+enddo
+do ie = 1, element_list%n_elements
+  vertices = element_list%element(ie)%vertex
+  if (any(vertices < 1) .or. any(vertices > node_list%n_nodes)) &
+    error stop 'Projection: invalid element vertex.'
+  on_axis = node_list%node(vertices)%axis_node
+  if (.not. any(on_axis)) cycle
+  if (.not. on_axis(1) .or. .not. on_axis(4) .or. any(on_axis(2:3))) &
+    error stop 'Projection: axis elements must have axis vertices 1 and 4 only.'
+  do j = 1, n_vertex_max
+    do k = j+1, n_vertex_max
+      if (vertices(j) == vertices(k)) error stop 'Projection: repeated vertex in an axis element.'
+    enddo
+  enddo
+#if STELLARATOR_MODEL
+  if (n_tht <= 0) error stop 'Projection: invalid stellarator poloidal grid size.'
+  if (mod(vertices(1)-1,n_tht) /= mod(ie-1,n_tht) .or. &
+      mod(vertices(4)-1,n_tht) /= mod(ie,n_tht)) &
+    error stop 'Projection: stellarator axis node and element angles disagree.'
+#endif
+enddo
+if (present(first_axis_node)) first_axis_node = first
+end subroutine validate_projection_axis_mesh
+
+! Transform basis values/derivatives and combine copies of a shared unknown
+! before physical derivatives and quadrature products are formed.  Deposited
+! loads use the RHS transform alone: their shared contributions sum on scatter.
+subroutine transform_projection_basis_for_axis_element(node_list, element, ielm, basis, n_components)
+use data_structure
+implicit none
+type(type_node_list), intent(in) :: node_list
+type(type_element), intent(in) :: element
+integer, intent(in) :: ielm, n_components
+real*8, intent(inout) :: basis(n_degrees,n_vertex_max,n_components)
+integer :: j, v1, v4
+
+call transform_projection_rhs_for_axis_element(node_list, element, ielm, basis, n_components)
+v1 = element%vertex(1)
+v4 = element%vertex(4)
+if (.not. node_list%node(v1)%axis_node .or. .not. node_list%node(v4)%axis_node) return
+do j = 1, n_degrees
+  if (node_list%node(v1)%index(j) == node_list%node(v4)%index(j)) then
+    basis(j,1,:) = basis(j,1,:) + basis(j,4,:)
+    basis(j,4,:) = 0.d0
+  endif
+enddo
+end subroutine transform_projection_basis_for_axis_element
+
 ! Transform basis functions for the axis nodes. This will solve for new degrees of freedom at the axis.
 ! This is the 2D version of the transform, useful for solving the Grad-Shafranov equation in mod_poiss.
 ! See the next subroutine, transform_basis_for_axis_element, if multiple Fourier modes need to be treated.
@@ -261,21 +352,29 @@ type(type_element),   intent(in)    :: element
 integer,              intent(in)    :: ielm, n_tor_local
 real*8,               intent(inout) :: RHS(n_degrees, n_vertex_max, n_tor_local)
 
-type(type_node) :: nodes(n_vertex_max)
-integer         :: iv, in
+real*8 :: Pmat(4,4), theta
+integer :: iv, in, vg
 
 if (.not. any(node_list%node(element%vertex(1:n_vertex_max))%axis_node)) return
 
-do iv = 1, n_vertex_max
-  call make_deep_copy_node(node_list%node(element%vertex(iv)), nodes(iv))
-enddo
-
-do in = 1, n_tor_local
-  call transform_rhs_for_axis_element(nodes, ielm, RHS(:,:,in), (/ 1 /), 1, (/ 1 /), 1)
-enddo
-
-do iv = 1, n_vertex_max
-  call dealloc_node(nodes(iv))
+do iv = 1, n_vertex_max, 3
+  vg = element%vertex(iv)
+  if (.not. node_list%node(vg)%axis_node) cycle
+  theta = 0.d0
+#if STELLARATOR_MODEL
+  block
+    use phys_module, only: pi, n_tht
+    if (iv == 1) then
+      theta = 2.d0*pi*float(mod(ielm-1,n_tht))/float(n_tht)
+    else
+      theta = 2.d0*pi*float(mod(ielm,n_tht))/float(n_tht)
+    endif
+  end block
+#endif
+  call axis_transform_matrix(node_list%node(vg), theta, Pmat)
+  do in = 1, n_tor_local
+    RHS(1:4,iv,in) = matmul(transpose(Pmat), RHS(1:4,iv,in))
+  enddo
 enddo
 
 end subroutine transform_projection_rhs_for_axis_element

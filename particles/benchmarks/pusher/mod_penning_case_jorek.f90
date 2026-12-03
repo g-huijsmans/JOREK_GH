@@ -17,7 +17,8 @@ rank_in, master_in, ifail_out)
   use projection_helpers,   only              : calc_rhs_f
   use mod_projection_helpers_test_tools, only : broadcast_dmumps_project_struct
   use mod_projection_helpers_test_tools, only : map_matrix_to_MUMPS_datastructure
-  use phys_module, only       : F0, central_mass, central_density, tstep
+  use phys_module, only       : F0, central_mass, central_density, tstep, treat_axis
+  use mod_axis_treatment, only: new_to_old_dofs_on_the_axis
   use constants, only         : mu_zero, el_chg, atomic_mass_unit
   use mpi_mod
   implicit none
@@ -31,6 +32,7 @@ rank_in, master_in, ifail_out)
   integer,                 intent(out),optional :: ifail_out 
 
   real*8              :: area, volume
+  real*8              :: new_axis_dofs(4), old_axis_dofs(4)
   real*8, allocatable :: integral_weights(:)
   integer             :: i, k, index
   real*8              :: t_norm, qom, B0, Phi0
@@ -89,7 +91,7 @@ rank_in, master_in, ifail_out)
   ! For U
   ! the shape of the function is fixed, and we can calculate the scale factor after
   ! projecting the function.
-  call calc_rhs_f(node_list,element_list,penning_U,p%rhs)
+  call calc_rhs_f(node_list,element_list,penning_U,p%rhs,apply_axis=treat_axis)
 
   call DMUMPS(p)
 
@@ -102,10 +104,15 @@ rank_in, master_in, ifail_out)
       ! p%rhs contains R^2 - 2 Z^2
       node_list%node(i)%values(1,k,2) = Phi0 * p%rhs(index) / F0_CHEAT_FACTOR
     enddo
+    if (treat_axis .and. node_list%node(i)%axis_node) then
+      new_axis_dofs = node_list%node(i)%values(1,1:4,2)
+      call new_to_old_dofs_on_the_axis(node_list, i, new_axis_dofs, old_axis_dofs)
+      node_list%node(i)%values(1,1:4,2) = old_axis_dofs
+    endif
   enddo
 
   ! For psi
-    call calc_rhs_f(node_list,element_list,penning_psi,p%rhs)
+    call calc_rhs_f(node_list,element_list,penning_psi,p%rhs,apply_axis=treat_axis)
   
   call DMUMPS(p)
   
@@ -117,6 +124,11 @@ rank_in, master_in, ifail_out)
       ! p^rhs contains -R^2/2
       node_list%node(i)%values(1,k,1) = B0*p%rhs(index)
     enddo
+    if (treat_axis .and. node_list%node(i)%axis_node) then
+      new_axis_dofs = node_list%node(i)%values(1,1:4,1)
+      call new_to_old_dofs_on_the_axis(node_list, i, new_axis_dofs, old_axis_dofs)
+      node_list%node(i)%values(1,1:4,1) = old_axis_dofs
+    endif
     node_list%node(i)%deltas = 0.d0
   enddo
   

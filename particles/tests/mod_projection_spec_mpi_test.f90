@@ -54,6 +54,7 @@ real*8,dimension(16),parameter  :: ref2D(16) = (/0.1008163, 0.0159184,  0.014217
 type(type_node_list),pointer    :: test_node_list
 type(type_element_list),pointer :: test_element_list
 integer                         :: rank_loc,n_tasks_loc,ifail_loc
+integer                         :: axis_polynomial_case = 1
 
 contains
 !> Fruit basket -----------------------------------
@@ -71,6 +72,7 @@ subroutine run_fruit_projection_spec_mpi(rank,n_tasks,ifail)
   call run_test_case(test_project_1_polar_even,'test_project_1_polar_even')
   call run_test_case(test_project_1_flux_odd,'test_project_1_flux_odd')
   call run_test_case(test_project_1_flux_even,'test_project_1_flux_even')
+  call run_test_case(test_projection_axis_polynomials,'test_projection_axis_polynomials')
   call run_test_case(test_projection_matrix_square,'test_projection_matrix_square')
   call run_test_case(test_omp_projection_matrix_square,'test_omp_projection_matrix_square')
   write(*,'(/A)') "  ... tearing-down: projection spec"
@@ -184,6 +186,147 @@ subroutine test_project_1_flux_even
   call project_f_with_assert_and_write(test_node_list,test_element_list,&
   f_1,mean_sol(6),rms_sol(6),trim(filename),trim(message),apply_dirichlet_bnd)
 end subroutine test_project_1_flux_even
+
+! A collapsed bilinear patch: R=2+s, Z=s*t.  Quadratic physical
+! polynomials are exactly representable here, including their axis derivatives.
+subroutine test_projection_axis_polynomials()
+  use data_structure, only: type_element_list, init_node_list, dealloc_node_list
+  use mod_parameters, only: n_degrees, n_tor
+  use phys_module, only: treat_axis, fix_axis_nodes
+  use basis_at_gaussian, only: initialise_basis, H, H_s, H_t
+  use gauss, only: n_gauss, wgauss
+  use constants, only: TWOPI
+  use mod_projection_helpers_test_tools, only: project_f, calc_rhs_f
+  implicit none
+  type(type_node_list) :: nodes
+  type(type_element_list), allocatable :: elements
+  real*8 :: raw(24), raw_explicit(24), transformed(24), expected(4)
+  real*8 :: x(2), xs(2), xt(2), exact_gradient(2), gradient(2)
+  real*8 :: nodal_gradient(2), hessian(2,2), val, vs, vt, jac, integral, exact_integral
+  real*8 :: field_error, gradient_error, nodal_error, t, s, rr, zz
+  integer :: i, j, ms, mt
+  logical :: saved_treat_axis, saved_fix_axis
+
+  ! This patch uses physical (R,Z) axis gradients, not stellarator coordinates.
+#if STELLARATOR_MODEL
+  return
+#endif
+  if (n_degrees /= 4) return
+  saved_treat_axis = treat_axis
+  saved_fix_axis = fix_axis_nodes
+  treat_axis = .true.
+  fix_axis_nodes = .false.
+  call initialise_basis()
+  call init_node_list(nodes, 4, 12*n_tor, 1)
+  allocate(elements)
+  elements%n_elements = 1
+  elements%element(1)%vertex = [1,2,3,4]
+  elements%element(1)%size = 1.d0
+  do i = 1, 4
+    s = 0.d0
+    if (i == 2 .or. i == 3) s = 1.d0
+    t = 0.d0
+    if (i >= 3) t = 1.d0
+    nodes%node(i)%x = 0.d0
+    nodes%node(i)%x(1,1,:) = [2.d0+s,s*t]
+    ! Bezier derivative DOFs point into the element at each endpoint.
+    nodes%node(i)%x(1,2,:) = (1.d0-2*s)*[1.d0,t]/3.d0
+    nodes%node(i)%x(1,3,:) = (1.d0-2*t)*[0.d0,s]/3.d0
+    nodes%node(i)%x(1,4,:) = (1.d0-2*s)*(1.d0-2*t)*[0.d0,1.d0]/9.d0
+    nodes%node(i)%axis_node = i == 1 .or. i == 4
+    nodes%node(i)%axis_dof = 0
+    nodes%node(i)%index = 0
+    nodes%node(i)%index(1:4) = [1,2,3,4]
+    if (nodes%node(i)%axis_node) then
+      nodes%node(i)%axis_dof = 3
+    else
+      nodes%node(i)%index(1:4) = 4*(i-1)+[1,2,3,4]
+    endif
+    nodes%node(i)%boundary = 0
+    nodes%node(i)%constrained = .false.
+  enddo
+
+  do axis_polynomial_case = 1, 6
+    call calc_rhs_f(nodes,elements,axis_polynomial,raw)
+    call calc_rhs_f(nodes,elements,axis_polynomial,raw_explicit,apply_axis=.false.)
+    call assert_equals(0.d0,maxval(abs(raw-raw_explicit)),0.d0,'Raw deposition interface changed')
+    call calc_rhs_f(nodes,elements,axis_polynomial,transformed,apply_axis=.true.)
+    call assert_equals(0.d0,transformed(7),0.d0,'Inactive axis equation has an analytic load')
+    call project_f(rank_loc,master_rank,nodes,elements,axis_polynomial,ifail_loc, &
+                   integral=integral,apply_dirichlet_bnd_in=.false.)
+    nodal_error = 0.d0
+    do i = 1, 4
+      rr = nodes%node(i)%x(1,1,1)
+      zz = nodes%node(i)%x(1,1,2)
+      call axis_polynomial_derivatives(rr,zz,nodal_gradient,hessian)
+      expected(1) = axis_polynomial(rr,zz)
+      expected(2) = dot_product(nodal_gradient,nodes%node(i)%x(1,2,:))
+      expected(3) = dot_product(nodal_gradient,nodes%node(i)%x(1,3,:))
+      expected(4) = dot_product(nodal_gradient,nodes%node(i)%x(1,4,:)) &
+                  + dot_product(nodes%node(i)%x(1,2,:),matmul(hessian,nodes%node(i)%x(1,3,:)))
+      nodal_error = max(nodal_error,maxval(abs(nodes%node(i)%values(1,1:4,1)-expected)))
+    enddo
+    field_error = 0.d0
+    gradient_error = 0.d0
+    exact_integral = 0.d0
+    do ms = 1, n_gauss
+      do mt = 1, n_gauss
+        x = 0.d0; xs = 0.d0; xt = 0.d0
+        val = 0.d0; vs = 0.d0; vt = 0.d0
+        do i = 1, 4
+          do j = 1, 4
+            x = x + nodes%node(i)%x(1,j,:)*H(i,j,ms,mt)
+            xs = xs + nodes%node(i)%x(1,j,:)*H_s(i,j,ms,mt)
+            xt = xt + nodes%node(i)%x(1,j,:)*H_t(i,j,ms,mt)
+            val = val + nodes%node(i)%values(1,j,1)*H(i,j,ms,mt)
+            vs = vs + nodes%node(i)%values(1,j,1)*H_s(i,j,ms,mt)
+            vt = vt + nodes%node(i)%values(1,j,1)*H_t(i,j,ms,mt)
+          enddo
+        enddo
+        jac = xs(1)*xt(2)-xs(2)*xt(1)
+        gradient = [xt(2)*vs-xs(2)*vt,-xt(1)*vs+xs(1)*vt]/jac
+        call axis_polynomial_derivatives(x(1),x(2),exact_gradient,hessian)
+        field_error = max(field_error,abs(val-axis_polynomial(x(1),x(2))))
+        gradient_error = max(gradient_error,maxval(abs(gradient-exact_gradient)))
+        exact_integral = exact_integral + axis_polynomial(x(1),x(2))*TWOPI*x(1)*jac*wgauss(ms)*wgauss(mt)
+      enddo
+    enddo
+    call assert_equals(0.d0,nodal_error,1.d-10,'Axis polynomial nodal values/derivatives')
+    call assert_equals(0.d0,field_error,1.d-10,'Axis polynomial physical values')
+    call assert_equals(0.d0,gradient_error,1.d-10,'Axis polynomial physical gradients')
+    if (rank_loc == master_rank) &
+      call assert_equals(exact_integral,integral,1.d-10,'Axis polynomial conservation')
+  enddo
+  call dealloc_node_list(nodes)
+  deallocate(elements)
+  treat_axis = saved_treat_axis
+  fix_axis_nodes = saved_fix_axis
+end subroutine test_projection_axis_polynomials
+
+real*8 function axis_polynomial(r,z)
+  real*8, intent(in) :: r,z
+  select case(axis_polynomial_case)
+  case(1); axis_polynomial = 1.d0
+  case(2); axis_polynomial = r
+  case(3); axis_polynomial = z
+  case(4); axis_polynomial = r*r
+  case(5); axis_polynomial = r*z
+  case(6); axis_polynomial = z*z
+  end select
+end function axis_polynomial
+
+subroutine axis_polynomial_derivatives(r,z,g,hess)
+  real*8, intent(in) :: r,z
+  real*8, intent(out) :: g(2),hess(2,2)
+  g = 0.d0; hess = 0.d0
+  select case(axis_polynomial_case)
+  case(2); g(1) = 1.d0
+  case(3); g(2) = 1.d0
+  case(4); g(1) = 2*r; hess(1,1) = 2.d0
+  case(5); g = [z,r]; hess(1,2) = 1.d0; hess(2,1) = 1.d0
+  case(6); g(2) = 2*z; hess(2,2) = 2.d0
+  end select
+end subroutine axis_polynomial_derivatives
 
 !> Project R onto a square grid
 subroutine test_project_R_square_10_10
