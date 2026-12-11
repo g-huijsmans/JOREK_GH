@@ -40,6 +40,7 @@ use mod_normalisations
 use phys_module, only: F0, tstep, nstep, nout, restart, rho_0, rho_1, rho_coef
 use phys_module, only: CENTRAL_MASS, CENTRAL_DENSITY, xcase, xpoint, index_now, index_start
 use phys_module, only: nstep_particles, nsubstep_particles, tstep_particles, nsubstep_electrons
+use phys_module, only: nsubstep_gc_electrons, gk_ion_boundary_policy
 use phys_module, only: part_group_configs, n_part_groups
 use phys_module, only: filter_perp, filter_hyper, filter_par, filter_perp_n0, filter_hyper_n0, filter_par_n0
 use phys_module, only: xtime, energies, mode, restart_particles, n_tht, n_leg
@@ -96,8 +97,8 @@ real*8, external :: T_ions, T_electrons
 integer   :: ifail, node_start, node_end
 integer   :: i, j, k, l, m, in, jn, inode, i_elm, index_rhs, i_diagno(6)
 integer   :: seed, i_rng, n_stream, ierr, i_tor, i_tor_start
-integer   :: n_ions_lost, n_electrons_lost, n_ions_lost_max, n_electrons_lost_max
-integer, allocatable :: index_lost_ions(:), index_lost_electrons(:)
+integer   :: n_ions_lost, n_electrons_lost, n_electrons_lost_pass
+real*8    :: energy_lost_pass, momentum_lost_pass, potential_lost_pass
 real*8    :: energy_local_lost_ions, energy_total_lost_ions, energy_local_lost_electrons, energy_total_lost_electrons, sum_energy
 real*8    :: energy_local_ions, energy_local_electrons, energy_total_ions, energy_total_electrons
 real*8    :: momentum_local_lost_ions, momentum_total_lost_ions, momentum_local_lost_electrons, momentum_total_lost_electrons, sum_momentum
@@ -109,12 +110,10 @@ real*8    :: density_min, density_s, density_t, density_st, mass_ratio, psi_n, t
 
 character*18 :: fileout, filepart
 real*8, allocatable  :: rhs_nodes(:,:), rhs_nodes_local(:,:)
-real*8, allocatable  :: reservoir_E_ions(:), reservoir_E_electrons(:), reservoir_P_ions(:), reservoir_P_electrons(:), reservoir_delta_E(:), reservoir_delta_P(:)
 integer              :: n_patches
 integer, allocatable :: patch_list(:)
 
 real*8, allocatable :: feedback_rhs_ions(:,:,:,:,:)
-
 
 psi_n_start = 0.d0          ! limit domain to psi_start:psi_end (in normalised psi)
 psi_n_end   = 1.5d0 
@@ -135,6 +134,20 @@ electron_group = 2
 !call sim%initialize(skip_group_config =.true.) 
 call sim%initialize()  
 call tr_meminit(sim%my_id, sim%n_mpi)
+! Field import may overwrite tstep; preserve the initialized input value.
+tstep_keep = tstep
+
+select case(trim(gk_ion_boundary_policy))
+case('whole_ring','truncate')
+  if(sim%my_id==0)write(*,*)'GK ion boundary policy: ',trim(gk_ion_boundary_policy)
+case default
+  if(sim%my_id==0)write(*,*)'ERROR: gk_ion_boundary_policy must be whole_ring or truncate'
+  call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+end select
+if (nsubstep_gc_electrons < 1) then
+  if(sim%my_id==0)write(*,*)'ERROR: nsubstep_gc_electrons must be at least one'
+  call MPI_ABORT(MPI_COMM_WORLD,1,ierr)
+endif
 
 if (nsubstep_electrons < 1) then
   if (sim%my_id == 0) write(*,*) 'ERROR: nsubstep_electrons must be at least one'
@@ -166,7 +179,7 @@ open(113,file='energies.txt')
 if (sim%my_id .eq. 0) call init_live_data()
 
 if (restart_particles) then
-  deallocate(sim%groups)
+  ! Keep initialized configuration metadata while reading particle arrays.
   partreader = event(read_action(filename='restart_particles.h5'))
   call with(sim, partreader)
 endif
@@ -287,12 +300,9 @@ if (.not. restart_particles) then
 
   n_ions_local      = size(sim%groups(ion_group)%particles,1)
   n_electrons_local = size(sim%groups(electron_group)%particles,1)
-  allocate(index_lost_ions(int(zero_fraction*n_ions_local)),     index_lost_electrons(int(zero_fraction*n_electrons_local)))
 
   n_ions_lost      = 0
   n_electrons_lost = 0
-  n_ions_lost_max      = size(index_lost_ions)
-  n_electrons_lost_max = size(index_lost_electrons)
 endif  ! restart_particles
 
 project_profiles = new_projection(sim%fields%node_list, sim%fields%element_list, &
@@ -315,9 +325,6 @@ project_density = new_projection(sim%fields%node_list, sim%fields%element_list, 
 !                      do_dirichlet_open_n0 = .false.,   do_dirichlet_corners_n0 = .false., do_neumann_n0 = .true. ,     &
                       do_dirichlet =.false.,                                                                             &
                       fractional_digits = 9, calc_integrals=.true., to_vtk=.true., to_h5=.true., basename='density', nsub=5)
-
-!allocate(project_density%rhs(n_order+1, n_vertex_max, sim%fields%element_list%n_elements, n_tor, 4))  !for ion and electron energy and momentum
-!project_density%rhs = 0.d0
 
 call with(sim, project_density)
 
@@ -397,19 +404,11 @@ do i=1, nstep_particles
   jorek_feedback%rhs = 0.d0
 
   jorek_feedback%rhs_gather_time = nsubstep_particles * tstep_particles
-  
-  reservoir_E_ions      = 0.d0
-  reservoir_P_ions      = 0.d0
-  reservoir_E_electrons = 0.d0
-  reservoir_P_electrons = 0.d0
-  reservoir_delta_E     = 0.d0
-  reservoir_delta_P     = 0.d0
-  project_density%rhs(:,:,:,:,1:4) = 0.d0
 
   call loop_particle_gc_local(sim, ion_group, 4, ion_group, electron_group,              &
                               jorek_feedback, project_profiles, project_density,         &
                               tstep_particles, nsubstep_particles, particle_start_time, &
-                              index_lost_ions, n_ions_lost, n_ions_lost_max,             &
+                              n_ions_lost, &
                               energy_local_ions,      energy_local_lost_ions,            &
                               momentum_local_ions,    momentum_local_lost_ions,          &
                               potential_local_ions,   potential_local_lost_ions,         &
@@ -417,50 +416,34 @@ do i=1, nstep_particles
                               
   feedback_rhs_ions = jorek_feedback%rhs               ! the ion contribution to the right hand side
 
-!--- reservoir_E_ions      contains energy to be transferred to ions (from collisions with background ions)
-!--- reservoir_E_electrons contains energy to be transferred to ions (from collisions with background electrons)
-!--- i.e. the labels ion/electron refer to the background species
-!  call MPI_ALLREDUCE(MPI_IN_PLACE, reservoir_E_ions,      size(reservoir_E_ions),      MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
-!  call MPI_ALLREDUCE(MPI_IN_PLACE, reservoir_P_ions,      size(reservoir_P_ions),      MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
-!  call MPI_ALLREDUCE(MPI_IN_PLACE, reservoir_E_electrons, size(reservoir_E_electrons), MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
-!  call MPI_ALLREDUCE(MPI_IN_PLACE, reservoir_P_electrons, size(reservoir_P_electrons), MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
- 
-!  if (sim%my_id .eq.0) write(*,'(A,4e18.10)') 'ions : reservoir_ions (E/P)      : ',sum(reservoir_E_ions),     sum(reservoir_P_ions)
-!  if (sim%my_id .eq.0) write(*,'(A,4e18.10)') 'ions : reservoir_electrons (E/P) : ',sum(reservoir_E_electrons),sum(reservoir_P_electrons)
-!  if (sim%my_id .eq.0) write(*,'(A,4e18.10)') 'ions : reservoir_delta (E/P)     : ',sum(reservoir_delta_E),    sum(reservoir_delta_P)
-                            
 !  call with(sim, project_density)
-
- ! call empty_reservoir(sim, project_density, project_profiles, 1, 1, reservoir_E_ions,      reservoir_P_ions,      patch_list, n_patches)
- ! call empty_reservoir(sim, project_density, project_profiles, 1, 2, reservoir_E_electrons, reservoir_P_electrons, patch_list, n_patches)
 
   write(*,*) sim%my_id, ' nsubstep_electrons, t_step_electrons : ',nsubstep_electrons
 
   tstep_electrons = tstep_particles / nsubstep_electrons
 
+  ! Losses accumulate over passes; active diagnostics are the last endpoint.
+  n_electrons_lost=0
+  energy_local_lost_electrons=0.d0
+  momentum_local_lost_electrons=0.d0
+  potential_local_lost_electrons=0.d0
   do k=1, nsubstep_electrons
-                            
-    reservoir_E_ions      = + reservoir_delta_E      ! use delta_E of ie collisions also for the ei collisions (to ensure conservation)
-    reservoir_P_ions      = + reservoir_delta_P
-    reservoir_E_electrons = 0.d0
-    reservoir_P_electrons = 0.d0
-    reservoir_delta_E     = 0.d0
-    reservoir_delta_P     = 0.d0
-    project_density%rhs(:,:,:,:,1:4) = 0.d0
 
-    jorek_feedback%rhs = feedback_rhs_ions !???????????????? WHY THIS
+    jorek_feedback%rhs = feedback_rhs_ions ! fixed ion load plus this electron pass
 
     call loop_particle_gc_local(sim, electron_group, 0,  ion_group, electron_group,           &
                                 jorek_feedback, project_profiles, project_density,            &
-                                tstep_electrons, nsubstep_particles, particle_start_time,     &
-                                index_lost_electrons, n_electrons_lost, n_electrons_lost_max, &
-                                energy_local_electrons,    energy_local_lost_electrons,       &
-                                momentum_local_electrons,  momentum_local_lost_electrons,     &
-                                potential_local_electrons, potential_local_lost_electrons,    &
+                                tstep_electrons, nsubstep_particles, &
+                                particle_start_time+(k-1)*tstep_electrons*nsubstep_particles, &
+                                n_electrons_lost_pass, &
+                                energy_local_electrons,    energy_lost_pass,       &
+                                momentum_local_electrons,  momentum_lost_pass,     &
+                                potential_local_electrons, potential_lost_pass,    &
                                 .true.)   ! electrons
-
-    reservoir_E_ions = reservoir_E_ions + reservoir_delta_E      ! use delta_E of ie collisions also for the ei collisions (to ensure conservation)
-    reservoir_P_ions = reservoir_P_ions + reservoir_delta_P
+    n_electrons_lost=n_electrons_lost+n_electrons_lost_pass
+    energy_local_lost_electrons=energy_local_lost_electrons+energy_lost_pass
+    momentum_local_lost_electrons=momentum_local_lost_electrons+momentum_lost_pass
+    potential_local_lost_electrons=potential_local_lost_electrons+potential_lost_pass
 
     do i_elm=1,sim%fields%element_list%n_elements    
       do in=1,n_vertex_max      
@@ -492,21 +475,7 @@ do i=1, nstep_particles
 
   enddo ! substep electrons
 
-!--- reservoir_E_ions      contains energy to be transferred to electrons (from collisions with background ions)
-!--- reservoir_E_electrons contains energy to be transferred to electrons (from collisions with background electrons)
-!--- i.e. the labels ion/electron refer to the background species
-!  call MPI_ALLREDUCE(MPI_IN_PLACE, reservoir_E_ions,      size(reservoir_E_ions),      MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
-!  call MPI_ALLREDUCE(MPI_IN_PLACE, reservoir_P_ions,      size(reservoir_P_ions),      MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
-!  call MPI_ALLREDUCE(MPI_IN_PLACE, reservoir_E_electrons, size(reservoir_E_electrons), MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
-!  call MPI_ALLREDUCE(MPI_IN_PLACE, reservoir_P_electrons, size(reservoir_P_electrons), MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
-
-!  if (sim%my_id .eq.0) write(*,'(A,4e18.10)') 'e    : reservoir_ions (E/P)      : ',sum(reservoir_E_ions),     sum(reservoir_P_ions)
-!  if (sim%my_id .eq.0) write(*,'(A,4e18.10)') 'e    : reservoir_electrons (E/P) : ',sum(reservoir_E_electrons),sum(reservoir_P_electrons)
-!  if (sim%my_id .eq.0) write(*,'(A,4e18.10)') 'e    : reservoir_deltas (E/P)    : ',sum(reservoir_delta_E),    sum(reservoir_delta_P)
-
 !  call with(sim, project_density)
-  
-  project_density%rhs = 0.d0
 
   sim%time = particle_start_time + tstep_particles * nsubstep_particles
   t_now    = sim%time
@@ -540,7 +509,6 @@ do i=1, nstep_particles
                               momentum_total_lost_ions, momentum_total_lost_electrons, momentum_total_ions,    momentum_total_electrons,     &
                               potential_total_lost_ions, potential_total_lost_electrons, potential_total_ions, potential_total_electrons
 
-
   if (sim%my_id .eq. 0) then
     call itg_energy(node_list,element_list,min(psi_start,psi_end),max(psi_start,psi_end),W_kin,W_tot)
     energies(:,1,index_now) = W_kin(:)
@@ -548,12 +516,9 @@ do i=1, nstep_particles
     write(*,'(A,32e14.6)') 'energies     : ',sim%time, W_kin
   endif
 
-   
   if (mod(index_now,n_update_density).eq. 0) then                    ! update ion density in jorek background (i.e. sim%fields)
-    if (sim%my_id .eq. 0) write(*,'(A,2e16.8)') 'updating density profile in sim%fields ',maxval(abs(project_density%rhs(1,:,:,1,1))),maxval(abs(project_density%rhs(1,:,:,1,2)))
     if (mod(index_now,nout).eq. 0) call project_density%set_vtk_active(.true.)
     call with(sim, project_density)
-    if (sim%my_id .eq. 0) write(*,'(A,2e16.8)') 'after updating density profile ',maxval(abs(project_density%rhs(1,:,:,1,1))),maxval(abs(project_density%rhs(1,:,:,1,2)))
     call project_density%set_vtk_active(.false.)
     do j=1, node_end
       sim%fields%node_list%node(j)%values(1:n_tor,1:4,5) = project_density%node_list%node(j)%values(1:n_tor,1:4,5) / (CENTRAL_DENSITY * 1.d20)
@@ -670,7 +635,6 @@ collision_frequency = 4.d0 / 3.d0 * sqrt(TWOPI)* Z**2 * EL_CHG**4 * zni * CLei &
 return
 end
 
-
 subroutine electron_ion_collision_frequency_v(zni, Te, v, electron_mass, collision_frequency)
   use constants
   real*8                  :: zni
@@ -691,91 +655,215 @@ subroutine electron_ion_collision_frequency_v(zni, Te, v, electron_mass, collisi
 return
 end
 
-subroutine electron_ion_small_angle_scattering_orb5(electron, electron_mass, zni, Te, delta_t, ran1, alfa)
+! Checked pitch coordinates. Negative perpendicular energy within roundoff of
+! the parallel energy is normalized to zero; genuinely negative energy fails.
+subroutine collision_coordinates(electron, speed, pitch, status)
   use mod_particle_types
-  use constants 
-  type(particle_gc_vpar)  :: electron
-  real*8                  :: electron_mass 
-  real*8                  :: zni        ! ion density [m^-3]
-  real*8                  :: Te         ! electron temperature [eV]
-  real*8                  :: delta_t
-  real*8                  :: ran1
-  real*8                  :: alfa
-  real*8                  :: collision_frequency, v_perp, v_norm
-  real*8                  :: pitch_angle, pitch_out, delta_pitch, delta_theta
-  
-  v_perp = sqrt(2.d0 * electron%B_norm * electron%mu)
-  
-  v_norm = sqrt(v_perp**2 + electron%vpar**2) 
-  
-  pitch_angle = electron%vpar / v_norm
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  implicit none
+  type(particle_gc_vpar), intent(in) :: electron
+  real*8, intent(out) :: speed, pitch
+  integer, intent(out) :: status
+  real*8 :: perpendicular, parallel_energy, perpendicular_energy
+  status=1;speed=0.d0;pitch=0.d0
+  if(.not.all(ieee_is_finite([electron%vpar,electron%mu,electron%B_norm])))return
+  if(electron%B_norm<=0.d0)return
+  if(abs(electron%vpar)>sqrt(huge(1.d0)/4.d0))return
+  if(electron%mu/=0.d0)then
+    if(log(abs(electron%mu))+log(electron%B_norm)>log(huge(1.d0)/4.d0))return
+  endif
+  parallel_energy=0.5d0*electron%vpar**2
+  perpendicular_energy=electron%mu*electron%B_norm
+  if(perpendicular_energy < -64.d0*epsilon(1.d0)*parallel_energy)return
+  perpendicular=sqrt(2.d0)*sqrt(max(0.d0,electron%mu))*sqrt(electron%B_norm)
+  speed=norm2([electron%vpar,perpendicular])
+  if(speed==0.d0)then
+    ! Only a genuinely stationary state is allowed through the zero-speed path.
+    if(electron%vpar/=0.d0.or.electron%mu/=0.d0)return
+    status=0
+    return
+  endif
+  pitch=electron%vpar/speed
+  if(abs(pitch)>1.d0+64.d0*epsilon(1.d0))return
+  pitch=max(-1.d0,min(1.d0,pitch))
+  status=0
+end subroutine
 
-  ! Kauffmann, EUTERPE, 2010
-  !pitch_angle = cos(atan(v_perp / electron%vpar))
+! Reconstruct perpendicular energy as a product of nonnegative pitch factors,
+! avoiding subtraction of nearly equal squared speeds at parallel endpoints.
+subroutine collision_finish(electron,speed,pitch,status)
+  use mod_particle_types
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  implicit none
+  type(particle_gc_vpar), intent(inout) :: electron
+  real*8, intent(in) :: speed,pitch
+  integer, intent(out) :: status
+  real*8 :: perpendicular,scaled,new_mu,new_vpar
+  status=1
+  if(.not.all(ieee_is_finite([speed,pitch])))return
+  if(speed<0.d0.or.abs(pitch)>1.d0)return
+  perpendicular=speed*sqrt((1.d0-pitch)*(1.d0+pitch))
+  if(perpendicular>0.d0)then
+    if(log(perpendicular)-0.5d0*log(electron%B_norm)>0.5d0*log(huge(1.d0)/2.d0))return
+  endif
+  scaled=perpendicular/sqrt(electron%B_norm)
+  new_mu=0.5d0*scaled**2
+  new_vpar=pitch*speed
+  if(.not.all(ieee_is_finite([new_mu,new_vpar])))return
+  electron%vpar=new_vpar;electron%mu=new_mu
+  status=0
+end subroutine
 
-  call electron_ion_collision_frequency_v(zni, Te, v_norm, electron_mass, collision_frequency)
+subroutine collision_lu_rate(density,temperature,mass,frequency,status)
+  use constants
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  implicit none
+  real*8,intent(in)::density,temperature,mass
+  real*8,intent(out)::frequency
+  integer,intent(out)::status
+  real*8::log_rate
+  status=1;frequency=0.d0
+  if(.not.all(ieee_is_finite([density,temperature,mass])))return
+  if(density<=0.d0.or.temperature<=0.d0.or.mass<=0.d0)return
+  log_rate=log(4.d0/3.d0*sqrt(TWOPI)*EL_CHG**4*14.d0/(2.d0*TWOPI*EPS_ZERO)**2) &
+      +log(density)-0.5d0*log(mass)-1.5d0*log(temperature)
+  if(log_rate>log(huge(1.d0))-2.d0)return
+  if(1.5d0*log(temperature)>log(huge(1.d0))-2.d0)return
+  if(1.5d0*log(temperature)+0.5d0*log(mass)+2.d0*log(2.d0*TWOPI*EPS_ZERO)<log(tiny(1.d0)))return
+  call electron_ion_collision_frequency(density,temperature,mass,frequency)
+  if(.not.ieee_is_finite(frequency))return
+  status=0
+end subroutine
 
-! T. Vernay, S. Brunner, L. Villard, B. F. McMillan, S. Jolliet, T. M. Tran, A. Bottino and J. P. Graves
-! PHYSICS OF PLASMAS 17, 122301 2010
+subroutine electron_ion_small_angle_scattering_orb5(electron,electron_mass,zni,Te,delta_t,ran1,alfa,status)
+  use mod_particle_types
+  use constants
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  implicit none
+  type(particle_gc_vpar), intent(inout) :: electron
+  real*8,intent(in)::electron_mass,zni,Te,delta_t,ran1,alfa
+  integer,intent(out)::status
+  real*8::speed,pitch,out_pitch,frequency,delta_theta,log_rate,log_angle,vth
+  call collision_coordinates(electron,speed,pitch,status)
+  if(status/=0)return
+  status=1
+  if(.not.all(ieee_is_finite([electron_mass,zni,Te,delta_t,ran1,alfa])))return
+  if(electron_mass<=0.d0.or.zni<=0.d0.or.Te<=0.d0.or.delta_t<0.d0.or.alfa<0.d0.or.alfa>1.d0)return
+  status=0
+  if(speed==0.d0.or.delta_t==0.d0)return
+  ! The unchanged thermal-speed expression is algebraically proportional to
+  ! density/(mass**2*speed**3); reject unrepresentable rates before division.
+  status=1
+  log_rate=log(0.25d0*EL_CHG**4*14.d0/(TWOPI*EPS_ZERO**2)) &
+      +log(zni)-2.d0*log(electron_mass)-3.d0*log(speed)
+  if(log_rate>log(huge(1.d0))-2.d0)return
+  if(log(Te)-log(electron_mass)>log(huge(1.d0))-2.d0)return
+  vth=sqrt(Te/electron_mass)
+  if(3.d0*log(vth)>log(huge(1.d0))-2.d0.or.2.d0*log(electron_mass)>log(huge(1.d0))-2.d0)return
+  if(3.d0*abs(log(vth)-log(speed))>log(huge(1.d0))-2.d0)return
+  if(2.d0*log(electron_mass)+3.d0*log(vth)+log(TWOPI*EPS_ZERO**2)<log(tiny(1.d0)))return
+  call electron_ion_collision_frequency_v(zni,Te,speed,electron_mass,frequency)
+  if(.not.ieee_is_finite(frequency))return
+  if(frequency<0.d0)return
+  if(frequency>1.d0)then
+    if(delta_t>huge(1.d0)/frequency)return
+  endif
+  if(ran1/=0.d0.and.frequency>0.d0)then
+    log_angle=log(2.d0)+log(abs(ran1))+0.5d0*(log(frequency)+log(delta_t))
+    if(log_angle>log(huge(1.d0))-2.d0)return
+  endif
+  delta_theta=2.d0*ran1*sqrt(frequency*delta_t)
+  out_pitch=pitch*cos(delta_theta)-sin(delta_theta)*sin(TWOPI*alfa)*sqrt((1.d0-pitch)*(1.d0+pitch))
+  ! Rotation is bounded analytically; only roundoff may exceed an endpoint.
+  if(abs(out_pitch)>1.d0+64.d0*epsilon(1.d0))return
+  out_pitch=max(-1.d0,min(1.d0,out_pitch))
+  call collision_finish(electron,speed,out_pitch,status)
+end subroutine
 
-!  delta_pitch = -2.d0 * pitch_angle * collision_frequency * delta_t &  
-!              + ran1 * sqrt(2.d0*(1.d0 - pitch_angle**2)*collision_frequency*delta_t)
-  
-!  pitch_out = pitch_angle + delta_pitch 
-!  electron%vpar = min(1.d0,pitch_out) * v_norm
+subroutine electron_ion_small_angle_scattering_lu(electron,frequency,delta_t,ran1,status,clip_sign,clip_excess)
+  use mod_particle_types
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  implicit none
+  type(particle_gc_vpar), intent(inout) :: electron
+  real*8,intent(in)::frequency,delta_t,ran1
+  integer,intent(out)::status
+  integer,intent(out),optional::clip_sign
+  real*8,intent(out),optional::clip_excess
+  real*8::speed,pitch,raw,h,out_pitch
+  if(present(clip_sign))clip_sign=0
+  if(present(clip_excess))clip_excess=0.d0
+  call collision_coordinates(electron,speed,pitch,status)
+  if(status/=0)return
+  status=1
+  if(.not.all(ieee_is_finite([frequency,delta_t,ran1])))return
+  if(frequency<0.d0.or.delta_t<0.d0.or.ran1<0.d0.or.ran1>1.d0)return
+  status=0
+  if(speed==0.d0.or.delta_t==0.d0)return
+  status=1
+  if(frequency>1.d0)then
+    if(delta_t>huge(1.d0)/frequency/16.d0)return
+  endif
+  h=frequency*delta_t
+  if(h>huge(1.d0)/16.d0)return
+  raw=pitch*(1.d0-h)+(ran1-0.5d0)*sqrt(12.d0*(1.d0-pitch)*(1.d0+pitch)*h)
+  if(.not.ieee_is_finite(raw))return
+  if(present(clip_sign))then
+    if(raw>1.d0)clip_sign=1
+    if(raw< -1.d0)clip_sign=-1
+  endif
+  if(present(clip_excess))clip_excess=max(0.d0,abs(raw)-1.d0)
+  out_pitch=max(-1.d0,min(1.d0,raw))
+  call collision_finish(electron,speed,out_pitch,status)
+end subroutine
 
-! Kauffmann, EUTERPE 2010
-! Lanti 2019, ran1 = random distribution mean 0, variance 1, alfa random uniform 0-1
-  delta_theta = 2.d0 * ran1 * sqrt(collision_frequency*delta_t)
-
-  electron%vpar = v_norm * (pitch_angle * cos(delta_theta) &
-
-                          - sin(delta_theta) * sin(TWOPI*alfa) * sqrt(1.d0 - pitch_angle**2))
-  
-  electron%mu   = (v_norm**2 - electron%vpar**2) / (2.d0 * electron%B_norm)
-  
-  !if (electron%mu .lt. 0.d0) stop 'negative energies are not acceptable'
-  
- 
-  return
-end
-  
-
-subroutine electron_ion_small_angle_scattering_lu(electron, collision_frequency, delta_t, ran1)
-use mod_particle_types
-type(particle_gc_vpar)  :: electron
-real*8                  :: delta_t
-real*8                  :: ran1
-real*8                  :: collision_frequency, v_par, v_perp, v_norm
-real*8                  :: pitch_angle, pitch_out
-
-v_par  = electron%vpar
-v_perp = sqrt(2.d0 * electron%B_norm * electron%mu)
-
-v_norm = sqrt(v_perp**2 + electron%vpar**2) 
-
-pitch_angle = electron%vpar / v_norm
-
-pitch_out = pitch_angle * (1.d0 - collision_frequency * delta_t) &
- 
-          + (ran1 - 0.5d0) * sqrt(12.d0*(1.d0 - pitch_angle**2) * collision_frequency * delta_t)
-
-electron%vpar = min(1.d0,pitch_out) * v_norm
-electron%mu   = (v_norm**2 - electron%vpar**2) / (2.d0 * electron%B_norm)
-
-v_par  = electron%vpar
-v_perp = sqrt(2.d0 * electron%B_norm * electron%mu)
-
-!electron%vpar = min(1.d0,pitch_out) / sqrt(max(0.01d0,1.d0 - pitch_out**2)) * v_perp
-
-return
-
-end
+! Drift-kinetic collision profiles use the same accepted GC as charge and force.
+! Only projected electron density and pressure enter the existing rate calls.
+subroutine electron_gc_collision_profile(sim,profiles,particle,density,temperature_eV,status)
+  use mod_particle_sim, only: particle_sim
+  use mod_project_particles, only: projection
+  use mod_particle_types, only: particle_gc_vpar
+  use mod_interp, only: interp_00,interp_RZ
+  use phys_module, only: CENTRAL_DENSITY,find_RZ_nearby_tol
+  use constants, only: EL_CHG
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+  implicit none
+  class(particle_sim),intent(in)::sim
+  type(projection),intent(in)::profiles
+  type(particle_gc_vpar),intent(in)::particle
+  real*8,intent(out)::density,temperature_eV
+  integer,intent(out)::status
+  real*8::moments(2),r,z,rs,rt,zs,zt,temperature
+  status=1;density=0.d0;temperature_eV=0.d0
+  if(particle%i_elm<=0.or.particle%i_elm>sim%fields%element_list%n_elements)return
+  if(.not.all(ieee_is_finite([particle%x,particle%st])))return
+  if(minval(particle%st)<0.d0.or.maxval(particle%st)>1.d0)return
+  call interp_RZ(sim%fields%node_list,sim%fields%element_list,particle%i_elm, &
+      particle%st(1),particle%st(2),r,rs,rt,z,zs,zt)
+  if(.not.all(ieee_is_finite([r,z,rs,rt,zs,zt])))return
+  if(rs*zt-rt*zs<=0.d0)return
+  if(any(abs([r,z]-particle%x(1:2))>sqrt(find_RZ_nearby_tol)))return
+  if(sum(([r,z]-particle%x(1:2))**2)>find_RZ_nearby_tol)return
+  call interp_00(profiles%node_list,sim%fields%element_list,particle%i_elm,[2,4],2, &
+      particle%st(1),particle%st(2),moments)
+  if(.not.all(ieee_is_finite(moments)))return
+  if(moments(1)<=0.d0)return
+  if(.not.ieee_is_finite(CENTRAL_DENSITY))return
+  if(CENTRAL_DENSITY<=0.d0.or.CENTRAL_DENSITY>huge(1.d0)/1.d20)return
+  ! Preserve the electron-density floor and the original RAW density in Te.
+  density=max(0.01d0*CENTRAL_DENSITY*1.d20,moments(1))
+  temperature_eV=10.d0
+  if(moments(2)>0.d0)then
+    if(log(moments(2))-log(moments(1))-log(EL_CHG)>log(huge(1.d0))-2.d0)return
+    temperature=moments(2)/moments(1)/EL_CHG
+    temperature_eV=max(temperature,10.d0)
+  endif
+  status=0
+end subroutine
 
 subroutine loop_particle_gc_local(sim, i_group, n_orbit, ion_group, electron_group ,                        &
                                  jorek_feedback, project_profiles, project_density,                         &
                                  timesteps, n_steps, particle_start_time,                                   &
-                                 lost, n_lost, n_lost_max,                                                  &
+                                 n_lost,                                                  &
                                  energy_local, energy_lost_local, momentum_local, momentum_lost_local,      &
                                  potential_energy_local, potential_energy_lost_local, update)
 use mod_parameters
@@ -791,10 +879,15 @@ use mod_particle_types, only: particle_gc_vpar, particle_kinetic_leapfrog, copy_
 use mod_event
 use mod_pcg32_rng
 use mod_interp, only: mode_moivre, interp_RZ, interp_0
-use mod_gc_variational, only : convert_gc_vpar_to_kinetic, copy_particle_gc_vpar, push_gc_rk4
+use phys_module, only: nsubstep_gc_electrons, gk_ion_boundary_policy
+use mod_gc_variational, only : convert_gc_vpar_to_kinetic, copy_particle_gc_vpar, push_gc_rk4, GC_NUMERICAL_FAILURE, &
+    gyro_ring_result, RING_FAILURE, RING_VALID, ion_ring_deposits
+use mod_gk_gc_boundary, only: gc_boundary_geometry, build_gc_boundary_geometry
 use constants,   only: MU_ZERO, ATOMIC_MASS_UNIT, K_BOLTZ, EL_CHG
 use phys_module, only: F0, CENTRAL_MASS, CENTRAL_DENSITY, ei_small_angle_scattering_Orb5, ei_small_angle_scattering_Lu
 use omp_lib
+use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+use, intrinsic :: iso_fortran_env, only: error_unit
 implicit none
 
 class(particle_sim), target, intent(inout)    :: sim
@@ -807,15 +900,21 @@ type(projection), target, intent(in)          :: project_density            ! pr
 real*8, intent(in)                            :: timesteps, particle_start_time ! the particle time step and starting time [s]
 integer, intent(in)                           :: n_steps                    ! the number of time steps
 logical, intent(in)                           :: update                     ! switch to update particle position (.true.) or calculate only rhs contribution to Poisson (not used currenly)
-integer                                       :: lost(*)                    ! stores the index of lost particles
+integer :: gc_status, gc_failures, gc_failures_global, gc_mpi_error
+integer :: profile_status,profile_failure_slot
+integer :: collision_status,collision_clip,collision_failure_slot,clip_positive,clip_negative
+real*8 :: collision_speed,collision_pitch,clip_excess,clip_max
+integer :: failure_slot, failure_kind
+type(gyro_ring_result) :: gyro_result
+type(gc_boundary_geometry), save :: gyro_boundary
+logical, save :: gyro_boundary_built=.false.
 integer                                       :: n_lost                     ! the current number of lost particles in lost array
-integer                                       :: n_lost_max                 ! the maximum number of lost particles to store (size(lost))
 real*8                                        :: energy_local,    energy_lost_local   ! the energy and energy loss in this timestep [J]
 real*8                                        :: momentum_local,  momentum_lost_local ! momentum and momentum loss in this timeste [kg m/s] (?)
 real*8                                        :: potential_energy_local, potential_energy_lost_local ! potential energy and potential energy loss [J]
 
 type(count_action)                            :: counter
-type(particle_gc_vpar)                        :: particle_tmp
+type(particle_gc_vpar)                        :: particle_tmp, collision_entry
 type(particle_kinetic_leapfrog), allocatable  :: p_orbit(:) 
 
 real*8, allocatable :: feedback_rhs(:,:,:,:,:)
@@ -835,11 +934,15 @@ integer(kind=1)     :: q_b
 integer   :: i, j, k, l, m, i_elm_old, i_elm, ifail, i_coll, n_coll_ei
 integer   :: seed, i_rng, n_stream, ierr, nthreads
 integer   :: i_tor, index_lm, i_elm_temp, n_phases, n_valid_phases
-logical   :: already_lost
 real*8    :: energy_before, energy_after
 real*8    :: va_par, va_perp, va_par_out, va_perp_out, delta_E_ab, delta_P_ab, E_ab, P_ab
 type(pcg32_rng), dimension(:), allocatable :: rng
 
+! This runtime imports one immutable mesh before particle advancement.
+if(.not.gyro_boundary_built)then
+  call build_gc_boundary_geometry(sim%fields%node_list,sim%fields%element_list,gyro_boundary)
+  gyro_boundary_built=.true.
+endif
 w0 = omp_get_wtime()
 
 if (sim%my_id .eq. 0)                                            write(*,*) sim%my_id,' particle loop, group : ',i_group
@@ -884,6 +987,12 @@ do i=1,n_stream
   call rng(i)%initialize(6, seed, n_stream, i)
 end do
 
+n_lost=0
+gc_failures=0
+profile_failure_slot=0
+collision_failure_slot=0;clip_positive=0;clip_negative=0;clip_max=0.d0
+failure_slot=0
+failure_kind=0
 select type (particles => sim%groups(i_group)%particles)
 type is (particle_gc_vpar)
 
@@ -895,54 +1004,66 @@ if (sim%my_id .eq. 0) write(*,*) 'starting loop gc : ',size(particles,1), n_orbi
   !$omp parallel do default(none) &
 #endif
   !$omp schedule(dynamic,10)                                                     &
-  !$omp shared(sim, particles, n_steps, timesteps, particle_start_time, update,  &
+  !$omp shared(profile_failure_slot,collision_failure_slot,gyro_boundary, sim, particles, n_steps, timesteps, particle_start_time, update, failure_slot, failure_kind, &
   !$omp rho_norm, t_norm, v_norm, E_norm, M_norm, zn_norm, Tev_norm, n_phases,   &
   !$omp n_orbit, central_density, central_mass, F0, i_group, electron_group,     &
-  !$omp rng, lost, n_lost, n_lost_max, ion_group,                                &
+  !$omp rng, ion_group,                                &
   !$omp ei_small_angle_scattering_Orb5, ei_small_angle_scattering_Lu,            &
-  !$omp project_profiles, project_density)                                       &
-  !$omp private(particle_tmp, i_rng, i,j,k,l,m, t, E, B, psi, U, rz_old, st_old, &
+  !$omp project_profiles, project_density, nsubstep_gc_electrons)                                       &
+  !$omp private(profile_status,collision_entry,collision_status,collision_clip,collision_speed,collision_pitch,clip_excess,gyro_result, gc_status, particle_tmp, i_rng, i,j,k,l,m, t, E, B, psi, U, rz_old, st_old, &
   !$omp i_elm_old, i_elm, zn0, zne0, zni0, Te_eV, Te0_eV, Ti0_eV,                &
   !$omp p_orbit, ran1, ran2,                                                     & 
-  !$omp P2, P3, P6, R_g, R_s, R_t, Z_g, Z_s, Z_t, xjac, HH, HH_s, HH_t, index_lm,&
+  !$omp P2, P3, P6, R_g, R_s, R_t, Z_g, Z_s, Z_t, xjac, HH, HH_s, HH_t, index_lm, i_tor,&
   !$omp R3, ran3, ran6, n_b, m_b, q_b, kT_b, v_b, q_heat, q_heat_par, n_valid_phases,&
   !$omp v_par, v_par_sum, mu_sum, v_perp_sum, Wk_sum,                            &
   !$omp vpar_i0, vpar_e0, vpar0, i_coll, n_coll_ei, collision_frequency,         &
   !$omp va_par, va_perp, va_par_out, va_perp_out, v_E, v_P,                      &
-  !$omp ifail, v, v_s, v_t, v_R, v_Z, HHZ, HHZ_p, already_lost, energy_before, energy_after)    &
-  !$omp reduction(+:feedback_rhs,                                                &
+  !$omp ifail, v, v_s, v_t, v_R, v_Z, HHZ, HHZ_p, energy_before, energy_after)    &
+  !$omp reduction(max:clip_max) reduction(+:clip_positive,clip_negative,n_lost, gc_failures, feedback_rhs,                                                &
   !$omp energy_lost_local, energy_local, momentum_lost_local, momentum_local,    &
   !$omp potential_energy_local, potential_energy_lost_local)
   do j=1,size(particles,1)
 
+    if (particles(j)%i_elm <= 0) cycle
+    call copy_particle_gc_vpar(particles(j),collision_entry)
     call copy_particle_gc_vpar(particles(j),particle_tmp)
 
     !i_rng = 1
     i_rng = omp_get_thread_num()+1
 
-    already_lost = .false.
-    if (particle_tmp%i_elm .le. 0) already_lost = .true.
-
-    call push_gc_rk4(sim%fields, particle_tmp, sim%groups(i_group)%mass, timesteps, n_steps, n_orbit) ! add B, P-orbit, and U to output of push_gc_rk4
-
-!    call sim%fields%calc_EBpsiU(sim%time, particles(j)%i_elm, particles(j)%st, particles(j)%x(3), E, B, psi, U)
-
-    if  (particle_tmp%i_elm .gt. 0)  then
-      call copy_particle_gc_vpar(particle_tmp, particles(j))
-    else
-      call copy_particle_gc_vpar(particle_tmp, particles(j))
-      if (.not. already_lost) then
-        energy_lost_local           = energy_lost_local           + (0.5d0 * particle_tmp%vpar**2 + particle_tmp%mu * particle_tmp%B_norm) * particle_tmp%weight
-        momentum_lost_local         = momentum_lost_local         + particle_tmp%vpar * particle_tmp%weight
-!        potential_energy_lost_local = potential_energy_lost_local + 0.5d0 * EL_CHG * particles(j)%q * F0 * U * particles(j)%weight
-        !$omp critical
-        if (n_lost .lt. n_lost_max) then
-          if (i_group .eq. 2) write(*,*) ' lost : ',j, n_lost,n_lost_max
-          n_lost       = n_lost + 1   ! check for size overrun
-          lost(n_lost) = j
-        endif
-        !$omp end critical
+    call push_gc_rk4(sim%fields, particle_tmp, sim%groups(i_group)%mass, timesteps, n_steps, n_orbit, &
+                     wall_status=gc_status, &
+                     integration_substeps=merge(nsubstep_gc_electrons,1,i_group==electron_group), &
+                     start_time=particle_start_time, gyro_boundary=gyro_boundary)
+    if(gc_status==GC_NUMERICAL_FAILURE)then
+      gc_failures=gc_failures+1
+      !$omp critical(gc_failure_report)
+      if (failure_slot == 0) then
+        failure_slot=j
+        failure_kind=1 ! numerical push failure
       endif
+      !$omp end critical(gc_failure_report)
+      cycle
+    endif
+    ! Validate profiles before committing this electron's accepted state.
+    if(particle_tmp%i_elm>0.and.i_group==electron_group.and.n_orbit==0.and. &
+        (ei_small_angle_scattering_Lu.or.ei_small_angle_scattering_Orb5))then
+      call electron_gc_collision_profile(sim,project_profiles,particle_tmp,zne0,Te0_eV,profile_status)
+      if(profile_status/=0)then
+        gc_failures=gc_failures+1
+        !$omp critical(profile_failure_report)
+        if(profile_failure_slot==0)profile_failure_slot=j
+        !$omp end critical(profile_failure_report)
+        cycle
+      endif
+    endif
+    ! Commit physical wall events using the pusher's accepted-state convention.
+    if (particle_tmp%i_elm <= 0) then
+      call copy_particle_gc_vpar(particle_tmp, particles(j))
+      energy_lost_local = energy_lost_local + &
+          (0.5d0 * particle_tmp%vpar**2 + particle_tmp%mu * particle_tmp%B_norm) * particle_tmp%weight
+      momentum_lost_local = momentum_lost_local + particle_tmp%vpar * particle_tmp%weight
+      n_lost=n_lost+1
     endif
 
     if (particle_tmp%i_elm .le. 0) cycle
@@ -954,9 +1075,58 @@ if (sim%my_id .eq. 0) write(*,*) 'starting loop gc : ',size(particles,1), n_orbi
 
     potential_energy_local = potential_energy_local + 0.5d0 * EL_CHG * particle_tmp%q * F0 * U * particle_tmp%weight  ! should be gyro-averaged
 
-    call convert_gc_vpar_to_kinetic(sim%fields%node_list, sim%fields%element_list, particle_tmp, B, sim%groups(i_group)%mass, n_phases, p_orbit, ifail)
-        
-    if (ifail .lt. 0) cycle
+    ! Drift-kinetic electron charge uses the accepted GC, as does its force.
+    ! No gyro conversion, location search or phase draw is needed for this load.
+    if (i_group == electron_group .and. n_orbit == 0) then
+      i_elm = particle_tmp%i_elm
+      call basisfunctions(particle_tmp%st(1), particle_tmp%st(2), HH, HH_s, HH_t)
+      call mode_moivre(particle_tmp%x(3), HHZ)
+      do l=1,n_vertex_max
+        do m=1,n_order+1
+
+          index_lm = (l-1)*(n_order+1) + m
+
+          v   = HH(l,m) * sim%fields%element_list%element(i_elm)%size(l,m) * particle_tmp%weight * particle_tmp%q * t_norm / F0
+
+          do i_tor=1,n_tor
+            feedback_rhs(m,l,i_elm,i_tor,1) = feedback_rhs(m,l,i_elm,i_tor,1) + HHZ(i_tor) * v
+          enddo
+
+        enddo   !< order
+      enddo     !< vertex
+      ! Collision profiles retain their existing gyro-point sampling below.
+      if (.not. (ei_small_angle_scattering_Lu .or. ei_small_angle_scattering_Orb5)) then
+        call copy_particle_gc_vpar(particle_tmp,particles(j))
+        cycle
+      endif
+    endif
+
+    if(i_group==electron_group.and.n_orbit==0)then
+      ! This is an accepted GC sample, not a random displaced gyro point.
+      ! No phase draw is consumed by drift-kinetic collision-profile sampling.
+      p_orbit(1)%i_elm=particle_tmp%i_elm;p_orbit(1)%st=particle_tmp%st
+      p_orbit(1)%x=particle_tmp%x;p_orbit(1)%weight=particle_tmp%weight
+      gyro_result=gyro_ring_result();gyro_result%n_valid=1
+      gyro_result%classification=RING_VALID;ifail=0
+    else
+    call convert_gc_vpar_to_kinetic(sim%fields%node_list, sim%fields%element_list, particle_tmp, B, sim%groups(i_group)%mass, n_phases, p_orbit, ifail, &
+         ring_result=gyro_result, boundary_geometry=gyro_boundary)
+    endif
+    if(gyro_result%classification==RING_FAILURE.or.gyro_result%n_valid==0)then
+      gc_failures=gc_failures+1
+      !$omp critical(gc_failure_report)
+      if (failure_slot == 0) then
+        failure_slot=j
+        failure_kind=2 ! unresolved/empty ring or missing collision profile point
+      endif
+      !$omp end critical(gc_failure_report)
+      cycle
+    endif
+    ! Defer acceptance until the ring or collision-profile sample is resolved.
+    call copy_particle_gc_vpar(particle_tmp,particles(j))
+    ! Both policies retain original point weights; the final scatter divides by N.
+    ! Whole-ring omission is the default. Truncate retains confirmed interior points.
+    if(.not.ion_ring_deposits(gyro_result))cycle
         
     n_valid_phases = 0
     v_par_sum  = 0.d0
@@ -974,6 +1144,8 @@ if (sim%my_id .eq. 0) write(*,*) 'starting loop gc : ',size(particles,1), n_orbi
   
       call mode_moivre(p_orbit(i)%x(3), HHZ)
 
+      ! Ion charge scatter needs no collision-profile interpolation.
+      if (i_group==electron_group.and.n_orbit/=0) then
       call interp_00(sim%fields%node_list, sim%fields%element_list, p_orbit(i)%i_elm, [5,6,7], 3, p_orbit(i)%st(1), p_orbit(i)%st(2), P3)
 
       zn0    = max(0.01d0,P3(1)) * zn_norm
@@ -989,6 +1161,9 @@ if (sim%my_id .eq. 0) write(*,*) 'starting loop gc : ',size(particles,1), n_orbi
       vpar_i0 = P6(5) / P6(1)
       vpar_e0 = P6(6) / P6(2)
 
+      endif
+
+      if (.not. (i_group == electron_group .and. n_orbit == 0)) then
       do l=1,n_vertex_max
         do m=1,n_order+1
   
@@ -1002,39 +1177,65 @@ if (sim%my_id .eq. 0) write(*,*) 'starting loop gc : ',size(particles,1), n_orbi
 
         enddo   !< order
       enddo     !< vertex
+      endif
     enddo       !< phases
 
     if (i_group .eq. electron_group) then
 
-      if (ei_small_angle_scattering_Lu) then
-
-        call electron_ion_collision_frequency(zne0, Te0_ev*EL_CHG, sim%groups(electron_group)%mass * ATOMIC_MASS_UNIT, collision_frequency)
-        n_coll_ei = 1 + int(collision_frequency * timesteps / 0.15d0)
-
-        energy_before = 0.5d0 * particles(j)%vpar**2 + particles(j)%mu * particles(j)%B_norm
-
-        do i_coll = 1, n_coll_ei
-          call rng(i_rng)%next(ran1)
-          call  electron_ion_small_angle_scattering_Lu(particles(j), collision_frequency, timesteps/real(n_coll_ei,8), ran1(1))
-        enddo
-
-        energy_after =  0.5d0 * particles(j)%vpar**2 + particles(j)%mu * particles(j)%B_norm
-
-      elseif (ei_small_angle_scattering_Orb5) then
-
-        n_coll_ei = 10
-
-        do i_coll = 1, n_coll_ei
-
+      collision_status=0
+      if (ei_small_angle_scattering_Lu.or.ei_small_angle_scattering_Orb5) then
+        call collision_coordinates(particles(j),collision_speed,collision_pitch,collision_status)
+      endif
+      if (collision_status==0.and.ei_small_angle_scattering_Lu) then
+        ! A stationary particle has no pitch. Consume one Lu draw, without
+        ! evaluating a collision frequency or introducing birth energy.
+        collision_frequency=0.d0;n_coll_ei=1
+        if(collision_speed>0.d0)then
+          call collision_lu_rate(zne0,Te0_eV*EL_CHG,sim%groups(electron_group)%mass*ATOMIC_MASS_UNIT, &
+              collision_frequency,collision_status)
+          if(collision_status==0)then
+            if(.not.ieee_is_finite(timesteps))then
+              collision_status=1
+            else if(timesteps<0.d0)then
+              collision_status=1
+            else if(collision_frequency>0.d0)then
+              if(timesteps>0.d0)then
+                if(log(timesteps)+log(collision_frequency)>log(0.15d0*real(huge(n_coll_ei)-1,8)))collision_status=1
+              endif
+            endif
+          endif
+          if(collision_status==0)n_coll_ei=1+int(collision_frequency*timesteps/0.15d0)
+        endif
+        if(collision_status==0)then
+          do i_coll=1,n_coll_ei
+            call rng(i_rng)%next(ran1)
+            call electron_ion_small_angle_scattering_Lu(particles(j),collision_frequency, &
+                timesteps/real(n_coll_ei,8),ran1(1),collision_status,collision_clip,clip_excess)
+            if(collision_status/=0)exit
+            if(collision_clip>0)clip_positive=clip_positive+1
+            if(collision_clip<0)clip_negative=clip_negative+1
+            clip_max=max(clip_max,clip_excess)
+          enddo
+        endif
+      elseif (collision_status==0.and.ei_small_angle_scattering_Orb5) then
+        ! Preserve ten calls and all thirty PCG draws, including zero speed.
+        n_coll_ei=10
+        do i_coll=1,n_coll_ei
           call rng(i_rng)%next(ran3)
-          ran2 = boxmueller_transform(ran3(1:2))
-          call electron_ion_small_angle_scattering_orb5(particles(j), sim%groups(electron_group)%mass * ATOMIC_MASS_UNIT, &
-                                                        zne0, Te0_ev*EL_CHG, timesteps/real(n_coll_ei,8), ran2(1), ran3(3))
+          ran2=boxmueller_transform(ran3(1:2))
+          call electron_ion_small_angle_scattering_orb5(particles(j), &
+              sim%groups(electron_group)%mass*ATOMIC_MASS_UNIT,zne0,Te0_eV*EL_CHG, &
+              timesteps/real(n_coll_ei,8),ran2(1),ran3(3),collision_status)
+          if(collision_status/=0)exit
         enddo
-      
-        energy_after =  0.5d0 * particles(j)%vpar**2 + particles(j)%mu * particles(j)%B_norm
-
-      endif ! small angle scattering model
+      endif
+      if(collision_status/=0)then
+        call copy_particle_gc_vpar(collision_entry,particles(j))
+        gc_failures=gc_failures+1
+        !$omp critical(collision_failure_report)
+        if(collision_failure_slot==0)collision_failure_slot=j
+        !$omp end critical(collision_failure_report)
+      endif
 
     endif   ! electron group
 
@@ -1042,6 +1243,48 @@ if (sim%my_id .eq. 0) write(*,*) 'starting loop gc : ',size(particles,1), n_orbi
   !$omp end parallel do
     
 end select
+
+! Collision diagnostics are bounded and emitted outside all worker threads.
+if(collision_failure_slot/=0)then
+  write(*,*)'Invalid pitch collision rank/group/retained-entry-slot: ',sim%my_id,i_group,collision_failure_slot
+  flush(6)
+endif
+if(ei_small_angle_scattering_Lu.and.i_group==electron_group)then
+  write(*,'(A,3I12,ES24.16E3)')'Lu clips rank/positive/negative/max-excess: ',sim%my_id,clip_positive,clip_negative,clip_max
+  flush(6)
+endif
+
+if(profile_failure_slot/=0)then
+  write(*,*)'Invalid GC collision profile rank/group/retained-entry-slot: ',sim%my_id,i_group,profile_failure_slot
+  flush(6)
+endif
+
+! Report at most one retained entry per rank and call, outside worker threads.
+! No partial load is published or passed to the field solve before the vote.
+if (gc_failures > 0) then
+  if(failure_slot==0.and.profile_failure_slot/=0)then
+    failure_slot=profile_failure_slot;failure_kind=4
+  endif
+  if(failure_slot==0)then
+    failure_slot=collision_failure_slot;failure_kind=3
+  endif
+  write(error_unit,*) 'Unresolved charged advance rank/group/count/slot/kind/time: ', &
+      sim%my_id,i_group,gc_failures,failure_slot,failure_kind,particle_start_time
+  select type (particles => sim%groups(i_group)%particles)
+  type is (particle_gc_vpar)
+    write(error_unit,*) 'Retained entry element/x/st/vpar/mu: ',particles(failure_slot)%i_elm, &
+        particles(failure_slot)%x,particles(failure_slot)%st,particles(failure_slot)%vpar,particles(failure_slot)%mu
+  end select
+  flush(error_unit)
+endif
+call MPI_ALLREDUCE(gc_failures,gc_failures_global,1,MPI_INTEGER,MPI_SUM,MPI_COMM_WORLD,gc_mpi_error)
+if(gc_failures_global/=0)then
+  if(sim%my_id==0)then
+    write(error_unit,*) 'Unresolved charged advances; stopping before field solve: ',gc_failures_global
+    flush(error_unit)
+  endif
+  call MPI_ABORT(MPI_COMM_WORLD,1,gc_mpi_error)
+endif
 
 t = particle_start_time + n_steps*timesteps
 
@@ -1408,7 +1651,6 @@ subroutine density_integral(node_list,element_list,f_density,psi_start,psi_end,t
   !write(*,'(A,4e14.6)') 'DENSITY INTEGRAL : ',total_particles, total_volume
   return
   end
-
 
 subroutine grid_reduction(node_list,element_list,psi_n_start,psi_n_end,n_tht)
 !----------------------------------------------------------------------
